@@ -85,6 +85,53 @@ HF_HUB_CACHE=<shared-hf-cache>
 Statuses: `passed`, `failed`, `timeout`, `blocked` (not enough devices),
 `dry-run`. The exit code is 0 only when nothing failed.
 
+## Incremental runs
+
+A run skips a job when nothing that decided it should run has changed since
+its last pass:
+
+```bash
+python3 -m local_npu run --repo <vllm> --base <ref> --output /tmp/run   # cached by default
+python3 -m local_npu run ... --no-cache                                # force everything
+python3 -m local_npu run ... --cache /tmp/my-cache.json                # custom state file
+```
+
+* The fingerprint covers the job definition (`commands`, `env`,
+  `num_devices`, timeout, working dir), the current change set with the content
+  hash of every changed path, and the checkout state (HEAD plus tracked
+  modifications). Untracked job output does not invalidate anything.
+* Only `passed` jobs are recorded; failures and `blocked` jobs always run again.
+* Cached jobs are reported as `[cached] <key> (inputs unchanged since ...)` and
+  counted separately in `summary.json` (`cached`), so a run of all-cached jobs
+  is visibly different from a run that executed them.
+* State lives in `~/.cache/local_npu/<checkout>.json` (one file per checkout);
+  `--coverage` disables the cache because cached jobs emit no coverage data.
+
+## Coverage
+
+`run --coverage` measures the code the jobs actually execute, including the
+processes they spawn (the vLLM EngineCore, pytest workers, torchrun ranks):
+
+```bash
+python3 -m local_npu run --repo <vllm-checkout> --base <ref> --output /tmp/run \
+  --coverage --coverage-source <vllm-checkout>
+```
+
+* `--coverage-source` takes a path or an importable module and is repeatable;
+  it defaults to the candidate repo tree. Narrow it to what the job is meant to
+  cover (the whole tree reports thousands of untouched files and a meaningless
+  total): `--coverage-source vllm.models.qwen4_exp --coverage-source
+  vllm.platforms`.
+* The report lists the measured files with the lowest coverage first, plus the
+  total for the selected sources.
+* Requires the `coverage` package in the job interpreter; the command exits
+  with the install hint when it is missing.
+* Nothing is injected into the job command: a generated `sitecustomize` shim
+  plus `COVERAGE_PROCESS_START` make every Python child record, so pytest,
+  torchrun and plain scripts all work.
+* Results land in `<output>/coverage/`: `.coveragerc`, the parallel data files,
+  `coverage.json` (machine readable) and a printed report.
+
 ## Running while a service holds the NPUs
 
 `local_npu` never talks to a served model, so a running service is not a

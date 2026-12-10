@@ -107,6 +107,162 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(written["failed"], ["native-npu-u"])
 
 
+class CacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        (self.repo / "tests.py").write_text("a = 1\n")
+        self.cache_path = Path(self.tmp.name) / "cache.json"
+        self.job = {
+            "key": "native-npu-t",
+            "commands": ["sh -c 'echo run >> runs.txt'"],
+        }
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, output: str, changed: list[str]) -> dict:
+        from local_npu.cache import Cache
+
+        return run_selection(
+            self.repo,
+            [dict(self.job, reasons=changed)],
+            Path(self.tmp.name) / output,
+            devices=1,
+            cache=Cache(self.cache_path),
+            changed=changed,
+        )
+
+    def test_unchanged_inputs_are_cached(self) -> None:
+        first = self._run("out1", ["tests.py"])
+        self.assertEqual(first["passed"], ["native-npu-t"])
+        second = self._run("out2", ["tests.py"])
+        self.assertEqual(second["cached"], ["native-npu-t"])
+        self.assertEqual(second["passed"], [])
+        runs = (self.repo / "runs.txt").read_text().count("run")
+        self.assertEqual(runs, 1, "cached job executed again")
+
+    def test_edited_input_forces_a_rerun(self) -> None:
+        self._run("out1", ["tests.py"])
+        (self.repo / "tests.py").write_text("a = 2\n")
+        second = self._run("out2", ["tests.py"])
+        self.assertEqual(second["passed"], ["native-npu-t"])
+        runs = (self.repo / "runs.txt").read_text().count("run")
+        self.assertEqual(runs, 2)
+
+    def test_failure_is_never_cached(self) -> None:
+        from local_npu.cache import Cache
+
+        job = {"key": "native-npu-f", "commands": ["sh -c 'exit 3'"]}
+        for output in ("out1", "out2"):
+            summary = run_selection(
+                self.repo,
+                [job],
+                Path(self.tmp.name) / output,
+                devices=1,
+                cache=Cache(self.cache_path),
+                changed=["tests.py"],
+            )
+            self.assertEqual(summary["failed"], ["native-npu-f"])
+            self.assertEqual(summary["cached"], [])
+
+
+class CoverageSupportTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.output = Path(self.tmp.name) / "run"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_prepare_writes_config_shim_and_env(self) -> None:
+        from local_npu import coverage_support
+
+        overrides, prefixes = coverage_support.prepare(
+            self.output, ["/repo/vllm", "vllm.platforms.npu"]
+        )
+        root = self.output / coverage_support.DIR_NAME
+        config = (root / coverage_support.CONFIG_NAME).read_text()
+        self.assertIn("parallel = True", config)
+        self.assertIn("/repo/vllm", config)
+        self.assertIn("vllm.platforms.npu", config)
+        self.assertTrue((root / coverage_support.SHIM_DIR / "sitecustomize.py").is_file())
+        self.assertEqual(
+            overrides["COVERAGE_PROCESS_START"], str(root / coverage_support.CONFIG_NAME)
+        )
+        self.assertTrue(prefixes["PYTHONPATH"].endswith(coverage_support.SHIM_DIR))
+
+    def test_report_prints_the_least_covered_files_first(self) -> None:
+        from local_npu import coverage_support
+
+        report = self.output / coverage_support.DIR_NAME / coverage_support.JSON_NAME
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(
+            json.dumps(
+                {
+                    "totals": {
+                        "percent_covered": 50.0,
+                        "num_statements": 10,
+                        "missing_lines": 5,
+                    },
+                    "files": {
+                        "pkg/a.py": {"summary": {"percent_covered": 90.0,
+                                                 "num_statements": 10,
+                                                 "missing_lines": 1}},
+                        "pkg/b.py": {"summary": {"percent_covered": 10.0,
+                                                 "num_statements": 20,
+                                                 "missing_lines": 18}},
+                    },
+                }
+            )
+        )
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            coverage_support._print_report(report, ["pkg"])
+        text = printed.getvalue()
+        self.assertIn("coverage total: 50.0%", text)
+        self.assertLess(text.index("pkg/b.py"), text.index("pkg/a.py"))
+
+    def test_prepare_resolves_module_names_to_repo_paths(self) -> None:
+        from local_npu import coverage_support
+
+        repo = Path(self.tmp.name) / "repo"
+        (repo / "vllm" / "models" / "qwen4_exp").mkdir(parents=True)
+        (repo / "vllm" / "platforms").mkdir(parents=True)
+
+        coverage_support.prepare(
+            self.output, ["vllm.models.qwen4_exp", "vllm.platforms", "unknown.mod"], repo
+        )
+        config = (self.output / coverage_support.DIR_NAME / coverage_support.CONFIG_NAME)
+        text = config.read_text()
+        # Paths, so the startup hook never imports the package.
+        self.assertIn(str(repo / "vllm" / "models" / "qwen4_exp"), text)
+        self.assertIn(str(repo / "vllm" / "platforms"), text)
+        self.assertIn("unknown.mod", text)
+
+    def test_finish_is_a_no_op_without_a_config(self) -> None:
+        from local_npu import coverage_support
+
+        self.assertIsNone(coverage_support.finish(self.output, ["vllm"]))
+
+    def test_env_prefix_prepends_to_the_job_value(self) -> None:
+        job = {
+            "key": "native-npu-t",
+            "commands": ['printf "%s" "$PYTHONPATH"'],
+            "env": {"PYTHONPATH": ".:.buildkite/scripts"},
+        }
+        result = run_job(
+            Path(self.tmp.name),
+            job,
+            self.output,
+            devices=1,
+            env_prefix={"PYTHONPATH": "/shim"},
+        )
+        log = Path(result["commands"][0]["log"]).read_text()
+        self.assertIn("/shim:.:.buildkite/scripts", log)
+
+
 class DeviceListTest(unittest.TestCase):
     def test_range_and_list(self) -> None:
         self.assertEqual(parse_device_list("8-11"), [8, 9, 10, 11])
@@ -146,6 +302,7 @@ class CliTest(unittest.TestCase):
                 str(output),
                 "--visible-devices",
                 "8-9",
+                "--no-cache",
             ]
         )
         self.assertEqual(code, 0)
@@ -168,6 +325,7 @@ class CliTest(unittest.TestCase):
                 "0-1",
                 "--env-file",
                 str(env_file),
+                "--no-cache",
             ]
         )
         self.assertEqual(code, 0)
@@ -199,7 +357,7 @@ class CliTest(unittest.TestCase):
         output = self.repo / "out"
         code = main(
             ["run", "--repo", str(self.repo), "--all", "--output", str(output),
-             "--visible-devices", "8-9"]
+             "--visible-devices", "8-9", "--no-cache"]
         )
         self.assertEqual(code, 0)
         summary = json.loads((output / "summary.json").read_text())

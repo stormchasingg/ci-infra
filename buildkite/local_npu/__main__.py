@@ -15,7 +15,8 @@ import json
 import sys
 from pathlib import Path
 
-from . import runner, selection
+from . import cache as cache_module
+from . import coverage_support, runner, selection
 
 UNMAPPED_PRINT_LIMIT = 20
 
@@ -58,6 +59,32 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--timeout-minutes", type=int, help="override the per-job timeout")
     run.add_argument("--env-file", type=Path, help="KEY=VALUE lines added to every job")
     run.add_argument("--cann-env", help="script sourced before every job command")
+    run.add_argument(
+        "--cache",
+        nargs="?",
+        const="auto",
+        default="auto",
+        help="skip jobs whose definition and changed inputs are unchanged since "
+        "their last pass; optional value overrides the state file path "
+        "(default: ~/.cache/local_npu/<checkout>.json)",
+    )
+    run.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="always run every selected job, ignoring the cache",
+    )
+    run.add_argument(
+        "--coverage",
+        action="store_true",
+        help="collect coverage from every process the jobs spawn and write "
+        "<output>/coverage/coverage.json (requires the 'coverage' package)",
+    )
+    run.add_argument(
+        "--coverage-source",
+        action="append",
+        help="path or module to measure when --coverage is set "
+        "(repeatable; default: the candidate repo tree)",
+    )
     run.add_argument("--dry-run", action="store_true", help="print the plan only")
     run.add_argument("--stop-on-failure", action="store_true")
     return parser
@@ -164,11 +191,38 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    job_cache = None
+    if args.coverage and not args.no_cache:
+        # Cached jobs would emit no coverage data, skewing the report.
+        print("cache: disabled for --coverage")
+    elif not args.no_cache and not args.dry_run:
+        path = args.cache
+        cache_path = cache_module.default_path(repo) if path in (None, "auto") else Path(path)
+        job_cache = cache_module.Cache(cache_path)
+        print(f"cache: {cache_path}")
+
+    env_prefix: dict[str, str] = {}
+    if args.coverage:
+        if not coverage_support.available():
+            print(
+                f"--coverage needs the 'coverage' package: "
+                f"{coverage_support.install_hint()}",
+                file=sys.stderr,
+            )
+            return 2
+        sources = args.coverage_source or [str(repo)]
+        cov_env, env_prefix = coverage_support.prepare(args.output, sources, repo)
+        extra_env.update(cov_env)
+        print(f"coverage sources: {', '.join(sources)}")
+
     summary = runner.run_selection(
         repo,
         selected,
         args.output,
         extra_env=extra_env,
+        env_prefix=env_prefix,
+        cache=job_cache,
+        changed=paths,
         timeout_minutes=args.timeout_minutes,
         devices=devices,
         dry_run=args.dry_run,
@@ -176,8 +230,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"passed {len(summary['passed'])}, failed {len(summary['failed'])}, "
-        f"blocked {len(summary['blocked'])}"
+        f"blocked {len(summary['blocked'])}, cached {len(summary['cached'])}"
     )
+    if args.coverage:
+        coverage_support.finish(args.output, args.coverage_source or [str(repo)])
     return 0 if not summary["failed"] else 1
 
 

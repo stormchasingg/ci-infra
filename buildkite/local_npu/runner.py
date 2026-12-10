@@ -17,6 +17,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import cache as cache_module
+
 LOG_NAME = "cmd-{:02d}.log"
 
 
@@ -67,6 +69,7 @@ def run_job(
     output: Path,
     *,
     extra_env: dict[str, str] | None = None,
+    env_prefix: dict[str, str] | None = None,
     timeout_seconds: int | None = None,
     devices: int | None = None,
     dry_run: bool = False,
@@ -84,6 +87,10 @@ def run_job(
     directory = output / key
     directory.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, **(job.get("env") or {}), **(extra_env or {}))
+    # `env_prefix` prepends to a value the job already sets (PYTHONPATH shims).
+    for name, prefix in (env_prefix or {}).items():
+        current = env.get(name)
+        env[name] = f"{prefix}:{current}" if current else prefix
     working_dir = repo / (job.get("working_dir") or ".")
     commands = job.get("commands") or []
     records: list[dict] = []
@@ -171,27 +178,55 @@ def run_selection(
     output: Path,
     *,
     extra_env: dict[str, str] | None = None,
+    env_prefix: dict[str, str] | None = None,
     timeout_minutes: int | None = None,
     devices: int | None = None,
     dry_run: bool = False,
     keep_going: bool = True,
+    cache: cache_module.Cache | None = None,
+    changed: list[str] | None = None,
 ) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []
+    state = cache_module.repo_state(repo) if cache is not None else ""
     for job in selected:
         timeout_seconds = timeout_minutes * 60 if timeout_minutes else (
             int(job.get("timeout_in_minutes", 60)) * 60
         )
+        digest = (
+            cache_module.fingerprint(job, repo, changed or [], state)
+            if cache is not None
+            else None
+        )
+        cached = cache.hit(job["key"], digest) if cache is not None and digest else None
+        if cached is not None:
+            results.append(
+                {
+                    "key": job["key"],
+                    "status": "cached",
+                    "reason": f"inputs unchanged since {cached.get('finished')}",
+                    "reasons": job.get("reasons", []),
+                }
+            )
+            print(f"[cached] {job['key']} (inputs unchanged since {cached.get('finished')})")
+            continue
+
         result = run_job(
             repo,
             job,
             output,
             extra_env=extra_env,
+            env_prefix=env_prefix,
             timeout_seconds=timeout_seconds,
             devices=devices,
             dry_run=dry_run,
         )
         results.append(result)
+        if cache is not None and digest and not dry_run:
+            if result["status"] == "passed":
+                cache.record(job["key"], digest)
+            else:
+                cache.drop(job["key"])
         print(f"[{result['status']:>7}] {result['key']}")
         if result["status"] in ("failed", "timeout"):
             _print_tail(result)
@@ -202,6 +237,7 @@ def run_selection(
         "passed": [r["key"] for r in results if r["status"] == "passed"],
         "failed": [r["key"] for r in results if r["status"] in ("failed", "timeout")],
         "blocked": [r["key"] for r in results if r["status"] == "blocked"],
+        "cached": [r["key"] for r in results if r["status"] == "cached"],
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
